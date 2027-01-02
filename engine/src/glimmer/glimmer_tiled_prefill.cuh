@@ -43,7 +43,12 @@ using strata::glimmer::tiled_ext::IQ3STiledChunk;
 using strata::glimmer::tiled_ext::IQ3XXSTiledChunk;
 using strata::glimmer::tiled_ext::IQ2STiledChunk;
 using strata::glimmer::tiled_ext::IQ2XSTiledChunk;
+using strata::glimmer::tiled_ext::IQ1MTiledChunk;
+using strata::glimmer::tiled_ext::IQ2XXSTiledChunk;
 using strata::glimmer::tiled_ext::detail::apply_sign4_i8x4;
+using strata::glimmer::tiled_ext::detail::iq1m_delta_x8_u32;
+using strata::glimmer::tiled_ext::detail::iq2xxs_grid_u32;
+using strata::glimmer::tiled_ext::detail::ksigns_iq2xs_fast;
 
 // Decode 8 consecutive floats of row `r_in_tile` (0..15) in 16-row tile `wc` at lane `lane` (0..31):
 //   subblock b = lane >> 2 (0..7, each 32 elements)
@@ -273,6 +278,46 @@ __device__ __forceinline__ void decode_tiled_8vals(
             v[k]     = dw * static_cast<float>(static_cast<int8_t>((a0 >> (8 * k)) & 0xFFu));
             v[k + 4] = dw * static_cast<float>(static_cast<int8_t>((a1 >> (8 * k)) & 0xFFu));
         }
+    } else if constexpr (KIND == tiled_ext::kIQ1M) {
+        const float d_s = __half2float(__ushort_as_half(__ldg(&wc.d_f16[r]))) * 0.125f;
+        const uint64_t sc = static_cast<uint64_t>(__ldg(&wc.sc_lo[r])) | (static_cast<uint64_t>(__ldg(&wc.sc_hi[r])) << 32);
+        const uint32_t bv = static_cast<uint32_t>((sc >> (6 * b)) & 63u);
+        const float dw = d_s * static_cast<float>(2u * (half16 ? ((bv >> 3) & 7u) : (bv & 7u)) + 1u);
+        const int j = b >> 1, s = b & 1;
+        const uint4 qv = __ldg(&wc.qs[(g << 2) | j]);
+        const uint2 qhv = __ldg(&wc.qh[(g << 2) | j]);
+        const uint32_t qw = hi_row ? (s ? qv.w : qv.z) : (s ? qv.y : qv.x);
+        const uint32_t h16 = ((hi_row ? qhv.y : qhv.x) >> (16 * s)) & 0xFFFFu;
+        const uint32_t qhb = (half16 ? (h16 >> 8) : h16) & 0xFFu;
+        const int l_lo = q & 1;
+        const uint32_t qh_sh = (q & 1) ? 4u : 8u;
+        const uint32_t dmask = l_lo ? 0x80u : 0x08u;
+        const int l_idx = half16 * 2 + l_lo;
+        const uint32_t iq_idx = ((qw >> (8 * l_idx)) & 0xFFu) | ((qhb << qh_sh) & 0x700u);
+        const bool neg_d = (qhb & dmask) != 0u;
+        const uint32_t a0 = iq1m_delta_x8_u32(iq_idx, 0, neg_d);
+        const uint32_t a1 = iq1m_delta_x8_u32(iq_idx, 1, neg_d);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            v[k]     = dw * static_cast<float>(static_cast<int8_t>((a0 >> (8 * k)) & 0xFFu));
+            v[k + 4] = dw * static_cast<float>(static_cast<int8_t>((a1 >> (8 * k)) & 0xFFu));
+        }
+    } else if constexpr (KIND == tiled_ext::kIQ2XXS) {
+        const float d_all = __half2float(__ushort_as_half(__ldg(&wc.d_f16[r]))) * 0.25f;
+        const int half = b >> 2, kk = b & 3;
+        const uint4 qv = __ldg(&wc.qs[half][(g << 2) | kk]);
+        const uint32_t aux0 = hi_row ? qv.z : qv.x;
+        const uint32_t aux1 = hi_row ? qv.w : qv.y;
+        const float dw = d_all * (0.5f + static_cast<float>(aux1 >> 28));
+        const uint32_t sgn_b = ksigns_iq2xs_fast(aux1 >> (7 * q));
+        const uint32_t idx = (aux0 >> (8 * q)) & 0xFFu;
+        const uint32_t a0 = apply_sign4_i8x4(iq2xxs_grid_u32(idx, 0), sgn_b & 0xFu);
+        const uint32_t a1 = apply_sign4_i8x4(iq2xxs_grid_u32(idx, 1), sgn_b >> 4);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            v[k]     = dw * static_cast<float>(static_cast<int8_t>((a0 >> (8 * k)) & 0xFFu));
+            v[k + 4] = dw * static_cast<float>(static_cast<int8_t>((a1 >> (8 * k)) & 0xFFu));
+        }
     }
 }
 
@@ -454,6 +499,8 @@ inline bool dispatch_any_tiled_kind(int kind, Fn&& fn) {
     case tiled_ext::kIQ3XXS: return fn(std::integral_constant<int, tiled_ext::kIQ3XXS>{}, static_cast<const IQ3XXSTiledChunk*>(nullptr));
     case tiled_ext::kIQ2S:   return fn(std::integral_constant<int, tiled_ext::kIQ2S>{},   static_cast<const IQ2STiledChunk*>(nullptr));
     case tiled_ext::kIQ2XS:  return fn(std::integral_constant<int, tiled_ext::kIQ2XS>{},  static_cast<const IQ2XSTiledChunk*>(nullptr));
+    case tiled_ext::kIQ1M:   return fn(std::integral_constant<int, tiled_ext::kIQ1M>{},   static_cast<const IQ1MTiledChunk*>(nullptr));
+    case tiled_ext::kIQ2XXS: return fn(std::integral_constant<int, tiled_ext::kIQ2XXS>{}, static_cast<const IQ2XXSTiledChunk*>(nullptr));
     default: return false;
     }
 }
